@@ -1,0 +1,576 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Yu 的賽車遊戲</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  body { background: #10131c; color: #fff; font-family: "Noto Sans TC", "Microsoft JhengHei", sans-serif; display: flex; flex-direction: column; align-items: center; min-height: 100vh; padding: 10px; }
+  h1 { font-size: 22px; margin: 4px 0 8px; letter-spacing: 2px; }
+  #wrap { position: relative; width: min(96vw, 880px); }
+  canvas { width: 100%; display: block; border-radius: 12px; background: #87b7e0; box-shadow: 0 8px 30px rgba(0,0,0,.5); }
+  #hud { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; margin: 10px 0; font-size: 15px; }
+  .stat { background: #1c2130; border: 1px solid #333c55; border-radius: 8px; padding: 6px 14px; }
+  .stat b { color: #ffd54a; font-size: 18px; }
+  #overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; background: rgba(10,12,20,.55); border-radius: 12px; text-align: center; padding: 16px; }
+  #overlay h2 { font-size: clamp(26px, 6vw, 44px); margin-bottom: 10px; text-shadow: 0 2px 8px #000; }
+  #overlay p { margin-bottom: 16px; line-height: 1.7; font-size: clamp(14px, 3vw, 17px); }
+  button.big { background: #e53935; color: #fff; border: none; border-radius: 10px; padding: 14px 44px; font-size: 20px; font-weight: bold; cursor: pointer; box-shadow: 0 4px 0 #8e1414; }
+  button.big:active { transform: translateY(3px); box-shadow: 0 1px 0 #8e1414; }
+  #touch { display: none; width: min(96vw, 880px); justify-content: space-between; margin-top: 10px; gap: 10px; }
+  .tgroup { display: flex; gap: 10px; }
+  .tbtn { width: 72px; height: 72px; border-radius: 50%; border: 2px solid #46527a; background: #232a42; color: #fff; font-size: 26px; touch-action: none; user-select: none; }
+  .tbtn.on { background: #e53935; }
+  #hint { color: #9aa5c4; font-size: 13px; margin-top: 8px; text-align: center; line-height: 1.6; }
+  @media (pointer: coarse) { #touch { display: flex; } }
+</style>
+</head>
+<body>
+<h1>🏎️ Yu 的賽車遊戲</h1>
+<div id="wrap">
+  <canvas id="game" width="880" height="540"></canvas>
+  <div id="overlay">
+    <h2 id="ovTitle">準備出發！</h2>
+    <p id="ovText">3 圈完賽，避開車流、衝出彎道！<br>方向鍵 / WASD 駕駛，手機用下方按鈕。</p>
+    <button class="big" id="startBtn">開始比賽</button>
+  </div>
+</div>
+<div id="hud">
+  <div class="stat">速度 <b id="speed">0</b> km/h</div>
+  <div class="stat">圈數 <b id="lap">1 / 3</b></div>
+  <div class="stat">時間 <b id="time">0:00.0</b></div>
+  <div class="stat">最佳圈速 <b id="bestLap">--</b></div>
+  <div class="stat">最高紀錄 <b id="record">--</b></div>
+</div>
+<div id="touch">
+  <div class="tgroup">
+    <button class="tbtn" id="btnLeft">◀</button>
+    <button class="tbtn" id="btnRight">▶</button>
+  </div>
+  <div class="tgroup">
+    <button class="tbtn" id="btnBrake">▼</button>
+    <button class="tbtn" id="btnGas">▲</button>
+  </div>
+</div>
+<p id="hint">↑ / W 油門　↓ / S 煞車　← → / A D 轉向　撞到車或衝出賽道會減速，彎道記得收油！</p>
+
+<script>
+'use strict';
+// ===== 基本設定 =====
+var canvas = document.getElementById('game');
+var ctx = canvas.getContext('2d');
+var W = canvas.width, H = canvas.height;
+
+var segmentLength = 200;      // 每段賽道長度
+var rumbleLength = 3;         // 紅白路緣交替段數
+var trackLength = 0;
+var lanes = 3;
+var roadWidth = 2000;
+var cameraHeight = 1050;
+var cameraDepth = 0.84;       // 視野
+var playerZ = cameraHeight * cameraDepth;
+var drawDistance = 160;       // 繪製段數
+var fogDensity = 5;
+var maxSpeed = segmentLength * 60; // 每秒最大距離
+var centrifugal = 0.31;
+var totalLaps = 3;
+
+var segments = [];
+var cars = [];
+var position = 0;        // 車子在賽道上的位置
+var playerX = 0;         // -1..1 橫向位置（可超出路肩）
+var speed = 0;
+var skyOffset = 0, hillOffset = 0, treeOffset = 0;
+var lap = 1, lapTime = 0, totalTime = 0, bestLap = null;
+var state = 'ready';     // ready | countdown | racing | finished
+var countdown = 0;
+var keys = {};
+var crashFlash = 0;
+
+var record = null;
+try { record = JSON.parse(localStorage.getItem('yu-racing-record') || 'null'); } catch (e) { record = null; }
+
+// ===== 賽道建立 =====
+function lastY() { return segments.length === 0 ? 0 : segments[segments.length - 1].p2.world.y; }
+function addSegment(curve, y) {
+  var n = segments.length;
+  segments.push({
+    index: n,
+    p1: { world: { y: lastY(), z: n * segmentLength }, camera: {}, screen: {} },
+    p2: { world: { y: y, z: (n + 1) * segmentLength }, camera: {}, screen: {} },
+    curve: curve,
+    sprites: [],
+    cars: [],
+    color: Math.floor(n / rumbleLength) % 2 ? 'dark' : 'light'
+  });
+}
+function addRoad(enter, hold, leave, curve, y) {
+  var startY = lastY(), endY = startY + y * segmentLength, total = enter + hold + leave;
+  var n;
+  for (n = 0; n < enter; n++) addSegment(curve * (n / enter), startY + (endY - startY) * (n / total));
+  for (n = 0; n < hold; n++) addSegment(curve, startY + (endY - startY) * ((enter + n) / total));
+  for (n = 0; n < leave; n++) addSegment(curve * (1 - n / leave), startY + (endY - startY) * ((enter + hold + n) / total));
+}
+function addSprite(n, type, offset) { segments[n].sprites.push({ type: type, offset: offset }); }
+
+function buildTrack() {
+  segments = [];
+  addRoad(25, 25, 25, 0, 0);        // 直線起步
+  addRoad(30, 30, 30, 2, 10);       // 右彎上坡
+  addRoad(30, 30, 30, -3, -5);      // 左彎
+  addRoad(25, 25, 25, 0, 20);       // 上坡直線
+  addRoad(35, 35, 35, 4, -15);      // 急右彎下坡
+  addRoad(30, 30, 30, -2, 0);
+  addRoad(25, 25, 25, 1, 8);
+  addRoad(40, 40, 40, -5, -10);     // 大左彎
+  addRoad(25, 25, 25, 0, 0);
+  addRoad(30, 30, 30, 3, 12);
+  addRoad(30, 30, 30, -4, -12);
+  addRoad(50, 50, 50, 0, 0);        // 終點直線
+  // 讓起終點高度接回 0
+  var dy = -lastY() / segments.length, i;
+  for (i = 0; i < segments.length; i++) {
+    segments[i].p1.world.y += dy * i;
+    segments[i].p2.world.y += dy * (i + 1);
+  }
+  trackLength = segments.length * segmentLength;
+  // 路邊景物
+  for (i = 10; i < segments.length; i += 4) {
+    var side = (i % 8 === 0) ? 1 : -1;
+    addSprite(i, (i % 12 === 0) ? 'sign' : 'tree', side * (2.2 + (i % 5) * 0.35));
+    if (i % 16 === 0) addSprite(i, 'tree', -side * 2.6);
+  }
+  // 起點拱門標記段
+  segments[0].color = 'start';
+  segments[1].color = 'start';
+}
+
+var CAR_COLORS = ['#1565c0', '#6a1b9a', '#ef6c00', '#2e7d32', '#00838f', '#ad1457', '#4e342e', '#37474f'];
+function resetCars() {
+  cars = [];
+  for (var i = 0; i < 42; i++) {
+    var offset = [-0.62, 0, 0.62][i % 3] + (Math.random() * 0.16 - 0.08);
+    var z = (30 + i * 26 + Math.random() * 14) * segmentLength;
+    var car = {
+      offset: offset,
+      z: z % trackLength,
+      speed: maxSpeed * (0.32 + Math.random() * 0.22),
+      color: CAR_COLORS[i % CAR_COLORS.length],
+      w: 0.62
+    };
+    cars.push(car);
+  }
+}
+
+function findSegment(z) {
+  return segments[Math.floor(z / segmentLength) % segments.length];
+}
+function increase(start, inc, max) {
+  var r = start + inc;
+  while (r >= max) r -= max;
+  while (r < 0) r += max;
+  return r;
+}
+function overlap(x1, w1, x2, w2, pct) {
+  var h1 = w1 * (pct || 1) / 2, h2 = w2 * (pct || 1) / 2;
+  return !(x1 + h1 < x2 - h2 || x1 - h1 > x2 + h2);
+}
+
+// ===== 更新 =====
+function update(dt) {
+  var playerSegment = findSegment(position + playerZ);
+  var speedPercent = speed / maxSpeed;
+  var dx = dt * 2.1 * speedPercent;
+  var startPosition = position;
+
+  // 轉向
+  if (keys.left) playerX -= dx;
+  if (keys.right) playerX += dx;
+  // 彎道離心力
+  playerX -= dx * speedPercent * playerSegment.curve * centrifugal;
+
+  // 油門 / 煞車
+  if (state === 'racing') {
+    if (keys.up) speed += maxSpeed * 0.32 * dt;
+    else speed -= maxSpeed * 0.10 * dt;
+    if (keys.down) speed -= maxSpeed * 0.85 * dt;
+  } else {
+    speed -= maxSpeed * 0.4 * dt;
+  }
+  // 衝出賽道減速
+  if (Math.abs(playerX) > 1 && speed > maxSpeed * 0.22) {
+    speed -= maxSpeed * 0.75 * dt;
+  }
+  playerX = Math.max(-2.4, Math.min(2.4, playerX));
+  speed = Math.max(0, Math.min(maxSpeed, speed));
+
+  // 對手車移動 + 碰撞
+  var i, car, carSegment;
+  for (i = 0; i < cars.length; i++) {
+    car = cars[i];
+    var oldSeg = findSegment(car.z);
+    car.z = increase(car.z, dt * car.speed, trackLength);
+    carSegment = findSegment(car.z);
+    if (oldSeg !== carSegment) {
+      var idx = oldSeg.cars.indexOf(car);
+      if (idx >= 0) oldSeg.cars.splice(idx, 1);
+      carSegment.cars.push(car);
+    }
+  }
+  if (state === 'racing' && speed > 0) {
+    for (i = 0; i < playerSegment.cars.length; i++) {
+      car = playerSegment.cars[i];
+      if (speed > car.speed && overlap(playerX, 0.62, car.offset, car.w, 0.85)) {
+        speed = car.speed * 0.92;
+        crashFlash = 0.25;
+        playerX += (playerX < car.offset ? -0.18 : 0.18);
+        break;
+      }
+    }
+    // 路邊景物碰撞
+    if (Math.abs(playerX) > 1) {
+      for (i = 0; i < playerSegment.sprites.length; i++) {
+        var sp = playerSegment.sprites[i];
+        if (overlap(playerX, 0.62, sp.offset, 0.7, 1)) {
+          speed = Math.min(speed, maxSpeed * 0.12);
+          crashFlash = 0.25;
+          break;
+        }
+      }
+    }
+  }
+
+  position = increase(position, dt * speed, trackLength);
+
+  // 背景捲動
+  skyOffset = increase(skyOffset, 0.001 * playerSegment.curve * speedPercent, 1);
+  hillOffset = increase(hillOffset, 0.002 * playerSegment.curve * speedPercent, 1);
+  treeOffset = increase(treeOffset, 0.003 * playerSegment.curve * speedPercent, 1);
+
+  // 計時與圈數
+  if (state === 'racing') {
+    lapTime += dt; totalTime += dt;
+    if (position < startPosition && startPosition > trackLength * 0.5) {
+      // 通過起終點
+      if (bestLap === null || lapTime < bestLap) bestLap = lapTime;
+      lapTime = 0;
+      lap++;
+      if (lap > totalLaps) finishRace();
+    }
+  }
+  if (crashFlash > 0) crashFlash -= dt;
+}
+
+function finishRace() {
+  state = 'finished';
+  var isRecord = false;
+  if (!record || totalTime < record.total) {
+    record = { total: totalTime, bestLap: bestLap };
+    try { localStorage.setItem('yu-racing-record', JSON.stringify(record)); } catch (e) {}
+    isRecord = true;
+  }
+  document.getElementById('ovTitle').textContent = '🏁 完賽！';
+  document.getElementById('ovText').innerHTML =
+    '總時間 ' + fmtTime(totalTime) + '　最佳圈速 ' + fmtTime(bestLap) +
+    (isRecord ? '<br>🎉 新紀錄！' : '<br>最高紀錄 ' + fmtTime(record.total));
+  document.getElementById('startBtn').textContent = '再跑一次';
+  document.getElementById('overlay').style.display = 'flex';
+}
+
+// ===== 繪圖 =====
+function project(p, cameraX, cameraY, cameraZ) {
+  p.camera.x = (p.world.x || 0) - cameraX;
+  p.camera.y = p.world.y - cameraY;
+  p.camera.z = p.world.z - cameraZ;
+  p.screen.scale = cameraDepth / Math.max(1, p.camera.z);
+  p.screen.x = Math.round(W / 2 + p.screen.scale * p.camera.x * W / 2);
+  p.screen.y = Math.round(H / 2 - p.screen.scale * p.camera.y * H / 2);
+  p.screen.w = Math.round(p.screen.scale * roadWidth * W / 2);
+}
+function polygon(x1, y1, x2, y2, x3, y3, x4, y4, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.lineTo(x3, y3); ctx.lineTo(x4, y4);
+  ctx.closePath(); ctx.fill();
+}
+function drawSegment(x1, y1, w1, x2, y2, w2, color) {
+  var r1 = w1 / 6, r2 = w2 / 6, l1 = w1 * 2 / lanes, l2 = w2 * 2 / lanes;
+  var grass = color === 'light' ? '#58a83c' : '#4f9c35';
+  var rumble = color === 'light' ? '#e8e8e8' : '#d32f2f';
+  var road = color === 'light' ? '#6b6b6b' : '#636363';
+  if (color === 'start') { road = '#f5f5f5'; rumble = '#212121'; }
+  ctx.fillStyle = grass; ctx.fillRect(0, y2, W, y1 - y2);
+  polygon(x1 - w1 - r1, y1, x1 - w1, y1, x2 - w2, y2, x2 - w2 - r2, y2, rumble);
+  polygon(x1 + w1 + r1, y1, x1 + w1, y1, x2 + w2, y2, x2 + w2 + r2, y2, rumble);
+  polygon(x1 - w1, y1, x1 + w1, y1, x2 + w2, y2, x2 - w2, y2, road);
+  if (color === 'light') {
+    var lx1 = x1 - w1 + l1, lx2 = x2 - w2 + l2;
+    for (var i = 1; i < lanes; i++) {
+      polygon(lx1 - w1 / 64, y1, lx1 + w1 / 64, y1, lx2 + w2 / 64, y2, lx2 - w2 / 64, y2, '#ffffff');
+      lx1 += l1; lx2 += l2;
+    }
+  }
+}
+function drawCarShape(cx, cy, w, color, isPlayer) {
+  var h = w * 0.52;
+  ctx.save();
+  ctx.translate(cx, cy);
+  // 車身
+  ctx.fillStyle = color;
+  roundRect(-w / 2, -h, w, h * 0.72, w * 0.12); ctx.fill();
+  // 車頂
+  ctx.fillStyle = shade(color, -28);
+  roundRect(-w * 0.34, -h * 1.22, w * 0.68, h * 0.5, w * 0.1); ctx.fill();
+  // 後窗
+  ctx.fillStyle = '#b3e5fc';
+  roundRect(-w * 0.28, -h * 1.16, w * 0.56, h * 0.34, w * 0.06); ctx.fill();
+  // 尾翼
+  ctx.fillStyle = shade(color, -45);
+  ctx.fillRect(-w * 0.52, -h * 0.98, w * 1.04, h * 0.1);
+  ctx.fillRect(-w * 0.4, -h * 0.9, w * 0.08, h * 0.18);
+  ctx.fillRect(w * 0.32, -h * 0.9, w * 0.08, h * 0.18);
+  // 輪胎
+  ctx.fillStyle = '#161616';
+  roundRect(-w * 0.56, -h * 0.34, w * 0.16, h * 0.36, w * 0.05); ctx.fill();
+  roundRect(w * 0.4, -h * 0.34, w * 0.16, h * 0.36, w * 0.05); ctx.fill();
+  // 尾燈
+  ctx.fillStyle = '#ff1744';
+  ctx.fillRect(-w * 0.44, -h * 0.62, w * 0.2, h * 0.12);
+  ctx.fillRect(w * 0.24, -h * 0.62, w * 0.2, h * 0.12);
+  if (isPlayer) {
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold ' + Math.round(w * 0.2) + 'px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('YU', 0, -h * 0.36);
+  }
+  ctx.restore();
+}
+function roundRect(x, y, w, h, r) {
+  r = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function shade(hex, amt) {
+  var n = parseInt(hex.slice(1), 16);
+  var r = Math.max(0, Math.min(255, (n >> 16) + amt));
+  var g = Math.max(0, Math.min(255, ((n >> 8) & 255) + amt));
+  var b = Math.max(0, Math.min(255, (n & 255) + amt));
+  return 'rgb(' + r + ',' + g + ',' + b + ')';
+}
+function drawSprite(type, cx, cy, scale) {
+  if (type === 'tree') {
+    var h = 9000 * scale * (W / 2) / 100;
+    h = Math.min(h, H);
+    ctx.fillStyle = '#5d4037';
+    ctx.fillRect(cx - h * 0.03, cy - h * 0.35, h * 0.06, h * 0.35);
+    ctx.fillStyle = '#2e7d32';
+    ctx.beginPath(); ctx.arc(cx, cy - h * 0.62, h * 0.3, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#388e3c';
+    ctx.beginPath(); ctx.arc(cx - h * 0.16, cy - h * 0.48, h * 0.2, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(cx + h * 0.16, cy - h * 0.48, h * 0.2, 0, Math.PI * 2); ctx.fill();
+  } else { // sign
+    var sh = Math.min(5200 * scale * (W / 2) / 100, H * 0.7);
+    ctx.fillStyle = '#757575';
+    ctx.fillRect(cx - sh * 0.02, cy - sh * 0.7, sh * 0.04, sh * 0.7);
+    ctx.fillStyle = '#1565c0';
+    roundRect(cx - sh * 0.3, cy - sh, sh * 0.6, sh * 0.34, sh * 0.04); ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold ' + Math.max(6, Math.round(sh * 0.2)) + 'px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('➤', cx, cy - sh * 0.74);
+  }
+}
+function drawBackground() {
+  var grad = ctx.createLinearGradient(0, 0, 0, H * 0.55);
+  grad.addColorStop(0, '#4a90d9'); grad.addColorStop(1, '#bfe3f7');
+  ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H * 0.55);
+  // 太陽
+  ctx.fillStyle = '#fff59d';
+  ctx.beginPath(); ctx.arc(W * 0.82, H * 0.13, 34, 0, Math.PI * 2); ctx.fill();
+  // 雲
+  ctx.fillStyle = 'rgba(255,255,255,.9)';
+  var i, cx;
+  for (i = 0; i < 6; i++) {
+    cx = ((i * 0.19 - skyOffset * 0.5) % 1.2 + 1.2) % 1.2 * W - W * 0.1;
+    var cy = H * (0.07 + (i % 3) * 0.06);
+    ctx.beginPath();
+    ctx.arc(cx, cy, 24, 0, Math.PI * 2);
+    ctx.arc(cx + 28, cy + 4, 18, 0, Math.PI * 2);
+    ctx.arc(cx - 28, cy + 5, 16, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // 遠山
+  ctx.fillStyle = '#7fa8c9';
+  ctx.beginPath(); ctx.moveTo(0, H * 0.55);
+  for (i = 0; i <= 10; i++) {
+    var mx = i / 10 * W;
+    var my = H * 0.55 - (Math.sin(i * 2.1 + hillOffset * 40) * 0.5 + 0.5) * H * 0.16 - H * 0.03;
+    ctx.lineTo(mx, my);
+  }
+  ctx.lineTo(W, H * 0.55); ctx.closePath(); ctx.fill();
+  // 近丘
+  ctx.fillStyle = '#5e9e52';
+  ctx.beginPath(); ctx.moveTo(0, H * 0.58);
+  for (i = 0; i <= 10; i++) {
+    var hx = i / 10 * W;
+    var hy = H * 0.58 - (Math.sin(i * 1.7 + 2 + treeOffset * 40) * 0.5 + 0.5) * H * 0.07;
+    ctx.lineTo(hx, hy);
+  }
+  ctx.lineTo(W, H * 0.58); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#58a83c'; ctx.fillRect(0, H * 0.58, W, H * 0.42);
+}
+
+function render() {
+  drawBackground();
+  var baseSegment = findSegment(position);
+  var basePercent = (position % segmentLength) / segmentLength;
+  var playerSegment = findSegment(position + playerZ);
+  var playerPercent = ((position + playerZ) % segmentLength) / segmentLength;
+  var playerY = playerSegment.p1.world.y + (playerSegment.p2.world.y - playerSegment.p1.world.y) * playerPercent;
+  var maxY = H;
+  var x = 0, dx = -(baseSegment.curve * basePercent);
+  var n, segment, looped, fog, scale;
+
+  for (n = 0; n < drawDistance; n++) {
+    segment = segments[(baseSegment.index + n) % segments.length];
+    segment.looped = segment.index < baseSegment.index;
+    segment.fog = Math.exp(-fogDensity * Math.pow(n / drawDistance, 2));
+    segment.clip = maxY;
+    var camZ = position - (segment.looped ? trackLength : 0);
+    project(segment.p1, playerX * roadWidth - x, playerY + cameraHeight, camZ);
+    project(segment.p2, playerX * roadWidth - x - dx, playerY + cameraHeight, camZ);
+    x += dx; dx += segment.curve;
+    if (segment.p1.camera.z <= cameraDepth || segment.p2.screen.y >= segment.p1.screen.y || segment.p2.screen.y >= maxY) continue;
+    drawSegment(segment.p1.screen.x, segment.p1.screen.y, segment.p1.screen.w,
+                segment.p2.screen.x, segment.p2.screen.y, segment.p2.screen.w, segment.color);
+    maxY = segment.p1.screen.y;
+  }
+
+  // 由遠到近畫景物與對手車
+  for (n = drawDistance - 1; n > 0; n--) {
+    segment = segments[(baseSegment.index + n) % segments.length];
+    var i;
+    for (i = 0; i < segment.sprites.length; i++) {
+      var sp = segment.sprites[i];
+      scale = segment.p1.screen.scale;
+      var sx = segment.p1.screen.x + scale * sp.offset * roadWidth * W / 2;
+      var sy = segment.p1.screen.y;
+      if (sy < segment.clip + 4) drawSprite(sp.type, sx, sy, scale);
+    }
+    for (i = 0; i < segment.cars.length; i++) {
+      var car = segment.cars[i];
+      var carPercent = (car.z % segmentLength) / segmentLength;
+      scale = segment.p1.screen.scale + (segment.p2.screen.scale - segment.p1.screen.scale) * carPercent;
+      var cx2 = segment.p1.screen.x + (segment.p2.screen.x - segment.p1.screen.x) * carPercent
+              + scale * car.offset * roadWidth * W / 2;
+      var cy2 = segment.p1.screen.y + (segment.p2.screen.y - segment.p1.screen.y) * carPercent;
+      var cw = scale * 0.62 * roadWidth * W / 2;
+      if (cw > 4) drawCarShape(cx2, cy2, cw, car.color, false);
+    }
+    // 霧效
+    if (segment.fog < 0.98 && segment.p1.screen.y < H) {
+      ctx.fillStyle = 'rgba(191,227,247,' + (1 - segment.fog) + ')';
+      ctx.fillRect(0, segment.p2.screen.y, W, segment.p1.screen.y - segment.p2.screen.y);
+    }
+  }
+
+  // 玩家車（震動 + 轉向傾斜）
+  var bounce = speed > 0 ? Math.random() * speed / maxSpeed * 3 : 0;
+  var steer = (keys.left ? -1 : 0) + (keys.right ? 1 : 0);
+  ctx.save();
+  ctx.translate(W / 2 + steer * 6, H - 26 + bounce);
+  ctx.rotate(steer * 0.02);
+  drawCarShape(0, 0, W * 0.21, '#e53935', true);
+  ctx.restore();
+
+  if (crashFlash > 0) {
+    ctx.fillStyle = 'rgba(255,40,40,' + Math.min(0.35, crashFlash) + ')';
+    ctx.fillRect(0, 0, W, H);
+  }
+  if (state === 'countdown') {
+    ctx.fillStyle = 'rgba(0,0,0,.25)'; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#ffd54a';
+    ctx.font = 'bold 110px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(countdown > 0.4 ? String(Math.ceil(countdown - 0.4)) : 'GO!', W / 2, H / 2);
+  }
+}
+
+// ===== HUD =====
+function fmtTime(t) {
+  if (t === null || t === undefined || !isFinite(t)) return '--';
+  var m = Math.floor(t / 60), s = t - m * 60;
+  return m + ':' + (s < 10 ? '0' : '') + s.toFixed(1);
+}
+function updateHud() {
+  document.getElementById('speed').textContent = Math.round(speed / maxSpeed * 288);
+  document.getElementById('lap').textContent = Math.min(lap, totalLaps) + ' / ' + totalLaps;
+  document.getElementById('time').textContent = fmtTime(totalTime);
+  document.getElementById('bestLap').textContent = fmtTime(bestLap);
+  document.getElementById('record').textContent = record ? fmtTime(record.total) : '--';
+}
+
+// ===== 流程 =====
+function startRace() {
+  position = 0; playerX = 0; speed = 0;
+  lap = 1; lapTime = 0; totalTime = 0; bestLap = null;
+  resetCars();
+  // 把車放進各自的段
+  var i;
+  for (i = 0; i < segments.length; i++) segments[i].cars = [];
+  for (i = 0; i < cars.length; i++) findSegment(cars[i].z).cars.push(cars[i]);
+  state = 'countdown'; countdown = 3.4;
+  document.getElementById('overlay').style.display = 'none';
+}
+document.getElementById('startBtn').addEventListener('click', startRace);
+
+// ===== 輸入 =====
+var KEYMAP = { ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right',
+               ArrowUp: 'up', KeyW: 'up', ArrowDown: 'down', KeyS: 'down' };
+window.addEventListener('keydown', function (e) {
+  if (KEYMAP[e.code]) { keys[KEYMAP[e.code]] = true; e.preventDefault(); }
+  if ((e.code === 'Space' || e.code === 'Enter') && state !== 'racing' && state !== 'countdown') startRace();
+});
+window.addEventListener('keyup', function (e) {
+  if (KEYMAP[e.code]) keys[KEYMAP[e.code]] = false;
+});
+function bindTouch(id, key) {
+  var el = document.getElementById(id);
+  function on(e) { e.preventDefault(); keys[key] = true; el.classList.add('on'); }
+  function off(e) { e.preventDefault(); keys[key] = false; el.classList.remove('on'); }
+  el.addEventListener('touchstart', on, { passive: false });
+  el.addEventListener('touchend', off, { passive: false });
+  el.addEventListener('touchcancel', off, { passive: false });
+  el.addEventListener('mousedown', on);
+  el.addEventListener('mouseup', off);
+  el.addEventListener('mouseleave', off);
+}
+bindTouch('btnLeft', 'left'); bindTouch('btnRight', 'right');
+bindTouch('btnGas', 'up'); bindTouch('btnBrake', 'down');
+
+// ===== 主迴圈 =====
+buildTrack();
+resetCars();
+for (var i0 = 0; i0 < cars.length; i0++) findSegment(cars[i0].z).cars.push(cars[i0]);
+var lastTs = 0;
+function frame(ts) {
+  var dt = Math.min(0.05, (ts - lastTs) / 1000 || 0.016);
+  lastTs = ts;
+  if (state === 'countdown') {
+    countdown -= dt;
+    if (countdown <= 0) state = 'racing';
+  }
+  update(dt);
+  render();
+  updateHud();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
