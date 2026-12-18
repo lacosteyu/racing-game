@@ -42,6 +42,7 @@
   <div class="stat">時間 <b id="time">0:00.0</b></div>
   <div class="stat">最佳圈速 <b id="bestLap">--</b></div>
   <div class="stat">最高紀錄 <b id="record">--</b></div>
+  <button class="stat" id="muteBtn" style="cursor:pointer">🔊 音效</button>
 </div>
 <div id="touch">
   <div class="tgroup">
@@ -223,7 +224,7 @@ function update(dt) {
       car = playerSegment.cars[i];
       if (speed > car.speed && overlap(playerX, 0.62, car.offset, car.w, 0.85)) {
         speed = car.speed * 0.92;
-        crashFlash = 0.25;
+        crashFlash = 0.25; playCrash();
         playerX += (playerX < car.offset ? -0.18 : 0.18);
         break;
       }
@@ -234,7 +235,7 @@ function update(dt) {
         var sp = playerSegment.sprites[i];
         if (overlap(playerX, 0.62, sp.offset, 0.7, 1)) {
           speed = Math.min(speed, maxSpeed * 0.12);
-          crashFlash = 0.25;
+          crashFlash = 0.25; playCrash();
           break;
         }
       }
@@ -263,7 +264,7 @@ function update(dt) {
 }
 
 function finishRace() {
-  state = 'finished';
+  state = 'finished'; playFinish();
   var isRecord = false;
   if (!record || totalTime < record.total) {
     record = { total: totalTime, bestLap: bestLap };
@@ -515,8 +516,58 @@ function updateHud() {
   document.getElementById('record').textContent = record ? fmtTime(record.total) : '--';
 }
 
+
+// ===== 音效（Web Audio 合成，無外部檔案）=====
+var AC=null, engineOsc=null, engineOsc2=null, engineGain=null, engineFilter=null, muted=false, lastBeep=99;
+function initAudio(){
+  if(AC){ if(AC.state==='suspended') AC.resume(); return; }
+  try{
+    AC=new (window.AudioContext||window.webkitAudioContext)();
+    engineFilter=AC.createBiquadFilter(); engineFilter.type='lowpass'; engineFilter.frequency.value=500;
+    engineGain=AC.createGain(); engineGain.gain.value=0;
+    engineOsc=AC.createOscillator(); engineOsc.type='sawtooth'; engineOsc.frequency.value=60;
+    engineOsc2=AC.createOscillator(); engineOsc2.type='square'; engineOsc2.frequency.value=30;
+    var g2=AC.createGain(); g2.gain.value=0.5;
+    engineOsc.connect(engineFilter); engineOsc2.connect(g2); g2.connect(engineFilter);
+    engineFilter.connect(engineGain); engineGain.connect(AC.destination);
+    engineOsc.start(); engineOsc2.start();
+  }catch(e){ AC=null; }
+}
+function beep(freq,dur,vol){
+  if(!AC||muted) return;
+  var o=AC.createOscillator(),g=AC.createGain();
+  o.type='square'; o.frequency.value=freq;
+  g.gain.setValueAtTime(vol||0.12,AC.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001,AC.currentTime+dur);
+  o.connect(g); g.connect(AC.destination); o.start(); o.stop(AC.currentTime+dur);
+}
+function playCrash(){
+  if(!AC||muted) return;
+  var len=AC.sampleRate*0.25, buf=AC.createBuffer(1,len,AC.sampleRate), d=buf.getChannelData(0);
+  for(var i=0;i<len;i++) d[i]=(Math.random()*2-1)*(1-i/len);
+  var src=AC.createBufferSource(); src.buffer=buf;
+  var f=AC.createBiquadFilter(); f.type='lowpass'; f.frequency.value=900;
+  var g=AC.createGain(); g.gain.value=0.35;
+  src.connect(f); f.connect(g); g.connect(AC.destination); src.start();
+  beep(70,0.25,0.2);
+}
+function playFinish(){ [523,659,784,1047].forEach(function(f,i){ setTimeout(function(){beep(f,0.35,0.14);},i*160); }); }
+function updateEngine(){
+  if(!AC||!engineOsc) return;
+  var pct=speed/maxSpeed, on=(state==='racing'||state==='countdown')&&!muted;
+  var freq=55+pct*220+(keys.up?25:0);
+  engineOsc.frequency.setTargetAtTime(freq,AC.currentTime,0.05);
+  engineOsc2.frequency.setTargetAtTime(freq/2,AC.currentTime,0.05);
+  engineFilter.frequency.setTargetAtTime(400+pct*1600,AC.currentTime,0.05);
+  engineGain.gain.setTargetAtTime(on?0.05+pct*0.07:0,AC.currentTime,0.08);
+}
+document.getElementById('muteBtn').addEventListener('click',function(){
+  muted=!muted; this.textContent=muted?'🔇 靜音':'🔊 音效'; if(!muted) initAudio();
+});
+
 // ===== 流程 =====
 function startRace() {
+  initAudio(); lastBeep=99;
   position = 0; playerX = 0; speed = 0;
   lap = 1; lapTime = 0; totalTime = 0; bestLap = null;
   resetCars();
@@ -563,8 +614,11 @@ function frame(ts) {
   lastTs = ts;
   if (state === 'countdown') {
     countdown -= dt;
+    var n = Math.ceil(countdown - 0.4);
+    if (n !== lastBeep && n >= 0) { lastBeep = n; beep(n === 0 ? 880 : 440, n === 0 ? 0.5 : 0.18, 0.14); }
     if (countdown <= 0) state = 'racing';
   }
+  updateEngine();
   update(dt);
   render();
   updateHud();
